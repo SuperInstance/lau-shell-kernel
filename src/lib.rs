@@ -538,14 +538,8 @@ impl Tile {
     }
 
     pub fn describe(&self) -> String {
-        let room = self
-            .room_id
-            .as_deref()
-            .unwrap_or("no-room");
-        let parent = self
-            .parent_id
-            .as_deref()
-            .unwrap_or("none");
+        let room = self.room_id.as_deref().unwrap_or("no-room");
+        let parent = self.parent_id.as_deref().unwrap_or("none");
         format!(
             "[{}] {} ({}) room={} parent={} children={} status={} \"{}\"",
             self.id,
@@ -712,7 +706,10 @@ impl TileIndex {
         }
         // by_tick — sorted insert
         let entry = (tile.created_tick, tile.id.clone());
-        let pos = self.by_tick.binary_search_by(|t| t.0.cmp(&tile.created_tick)).unwrap_or_else(|e| e);
+        let pos = self
+            .by_tick
+            .binary_search_by(|t| t.0.cmp(&tile.created_tick))
+            .unwrap_or_else(|e| e);
         self.by_tick.insert(pos, entry);
     }
 
@@ -784,10 +781,7 @@ impl TileStore {
     }
 
     pub fn query(&self, filter: TileFilter) -> Vec<&Tile> {
-        self.tiles
-            .values()
-            .filter(|t| filter.matches(t))
-            .collect()
+        self.tiles.values().filter(|t| filter.matches(t)).collect()
     }
 
     pub fn children_of(&self, tile_id: &str) -> Vec<&Tile> {
@@ -816,8 +810,7 @@ impl TileStore {
             let path = self.universe.tile_path(&tile.id);
             let json = serde_json::to_string_pretty(tile)
                 .map_err(|e| format!("serialize tile {}: {}", tile.id, e))?;
-            fs::write(&path, json)
-                .map_err(|e| format!("write tile {}: {}", tile.id, e))?;
+            fs::write(&path, json).map_err(|e| format!("write tile {}: {}", tile.id, e))?;
         }
         Ok(())
     }
@@ -1456,7 +1449,9 @@ mod tests {
     #[test]
     fn filter_matches_type() {
         let t = Tile::new(TileType::Observation, "x");
-        assert!(TileFilter::new().tile_type(TileType::Observation).matches(&t));
+        assert!(TileFilter::new()
+            .tile_type(TileType::Observation)
+            .matches(&t));
         assert!(!TileFilter::new().tile_type(TileType::Action).matches(&t));
     }
 
@@ -1847,10 +1842,7 @@ mod tests {
         let mut k = ShellKernel::new(ShellKind::Hermes, &kernel_path(&tmp, "k17"));
         k.bootstrap().unwrap();
         let _child_id = k.spawn_child(ShellKind::ZeroClaw, "child1").unwrap();
-        let child_path = format!(
-            "{}/children/child1",
-            kernel_path(&tmp, "k17")
-        );
+        let child_path = format!("{}/children/child1", kernel_path(&tmp, "k17"));
         assert!(Path::new(&child_path).is_dir());
     }
 
@@ -1903,7 +1895,10 @@ mod tests {
     #[test]
     fn port_protocol_display() {
         assert_eq!(PortProtocol::Telegram.to_string(), "Telegram");
-        assert_eq!(PortProtocol::Custom("foo".into()).to_string(), "Custom(foo)");
+        assert_eq!(
+            PortProtocol::Custom("foo".into()).to_string(),
+            "Custom(foo)"
+        );
     }
 
     #[test]
