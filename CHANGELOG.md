@@ -7,7 +7,7 @@ Fixed
 - `advance_tick` reports the tiles created and cost spent since the last tick.
 - `Allowance::use_api` refuses negative and non-finite costs.
 - `describe` no longer panics on multi-byte text.
-- Stricter names for tile ids and child shells; stricter `can_access`.
+- Stricter names for tile ids and child shells; stricter `can_access` (paths over 4096 bytes are refused).
 - A failed `load` leaves the store as it was; replacing a tile does not index it twice.
 
 Changed

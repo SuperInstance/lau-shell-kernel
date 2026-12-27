@@ -1058,7 +1058,8 @@ pub struct ShellStatus {
 
 /// The real location of a path whose last parts need not exist yet.
 fn resolve(path: &Path) -> Option<std::path::PathBuf> {
-    if path.as_os_str().is_empty() {
+    // The limit also bounds the recursion below.
+    if path.as_os_str().is_empty() || path.as_os_str().len() > 4096 {
         return None;
     }
     if let Ok(real) = path.canonicalize() {
@@ -1339,6 +1340,16 @@ mod tests {
         assert!(!k.can_access(&format!("{root}-other/file")));
         assert!(!k.can_access(&format!("{root}/missing/../../file")));
         assert!(k.can_access(&format!("{root}/new-file")));
+    }
+
+    #[test]
+    fn a_very_long_path_is_refused_not_a_crash() {
+        let t = tmp();
+        let root = kernel_path(&t, "k");
+        let mut k = ShellKernel::new(ShellKind::Hermes, &root);
+        k.bootstrap().unwrap();
+        let long = format!("{root}{}", "/a".repeat(100_000));
+        assert!(!k.can_access(&long));
     }
 
     #[test]
