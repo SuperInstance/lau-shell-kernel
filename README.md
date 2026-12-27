@@ -2,7 +2,7 @@
 
 **The bare shell kernel — the hermes-construct in Rust form. An empty shell with no rooms, no ensigns, no APIs. The construct that can be cloned and decomposed by Hermes.**
 
-`lau-shell-kernel` is the foundational runtime for agent shells in the PLATO ecosystem. A `ShellKernel` is a self-contained unit of agency: it has an identity, a filesystem-backed universe, a tile-based memory store, communication ports, resource allowances, and the ability to spawn child shells. Everything an agent *does* becomes a `Tile`, everything it *communicates through* is a `Port`, and everything it *spends* is tracked as conservation budget.
+`lau-shell-kernel` is the foundational runtime for agent shells in the PLATO ecosystem. A `ShellKernel` is a self-contained unit of agency: it has an identity, a filesystem-backed universe, a tile-based memory store, communication ports, resource allowances, and the ability to spawn child shells. Everything an agent *does* becomes a `Tile`, everything it *communicates through* is a `Port`, and each new tile is charged to a conservation budget.
 
 ## Key Idea
 
@@ -15,7 +15,7 @@ The shell kernel is modeled on the metaphor of a starship or station:
 | **Tiles** | `Tile`, `TileStore` | The fundamental unit — every thought, observation, action, artifact |
 | **Rooms** | Directories in `Universe` | Organizational containers for tiles |
 | **Ports** | `Port` | Communication channels (Telegram, HTTP, MQTT, etc.) |
-| **Allowances** | `Allowance` | Budgeted API access with rate limits and permissions |
+| **Allowances** | `Allowance` | A spending budget per API, with a rate limit and permissions on record |
 | **Ensigns** | Directories in `Universe` | Sub-agent workers |
 | **Children** | `ShellKernel::spawn_child` | Nested shells with parent/child relationships |
 | **Conservation** | `conservation_budget` | Energy/budget tracking per tile creation |
@@ -28,7 +28,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lau-shell-kernel = "0.1.0"
+lau-shell-kernel = "0.2"
 ```
 
 Requires **Rust 2021 edition**. Dependencies:
@@ -197,7 +197,7 @@ println!("Loaded {} tiles", kernel2.tile_store.count());
 | `.status()` | Get shell status snapshot |
 | `.shutdown()` | Flush tiles, disable ports |
 | `.is_sandboxed()` | Check if shell is sandboxed (ZeroClaw/CUDAClaw) |
-| `.can_access(path)` | Check filesystem access within universe |
+| `.can_access(path)` | Is the path inside the universe (a check, not a sandbox) |
 
 ### Tile
 
@@ -275,12 +275,14 @@ TileFilter::new()
 | Field | Description |
 |---|---|
 | `api` | API name (e.g., "openai") |
-| `rate_limit` | Max requests per interval |
+| `rate_limit` | A number on record; this crate does not enforce it |
 | `budget` / `budget_used` | Spending tracking |
-| `permissions` | Granted API capabilities |
+| `permissions` | A list you can check; not enforced |
 | `expires` | Optional expiration tick |
 
 ### ShellConfig
+
+Only `max_tiles` and `max_child_shells` are enforced here. The budget is `ShellKernel::conservation_budget` (1,000 unless you set it); the other fields are for the layers above.
 
 | Field | Default | Minimal | Hermes |
 |---|---|---|---|
@@ -306,7 +308,6 @@ TileFilter::new()
 ```
 <universe_path>/
 ├── shell.json          # Shell configuration
-├── state.json          # Runtime state
 ├── rooms/              # Room directories
 │   ├── bridge/
 │   └── engineering/
@@ -315,8 +316,7 @@ TileFilter::new()
 │   └── tile-2.json
 ├── ensigns/            # Ensign (sub-agent) directories
 │   └── worker-1/
-├── ports/              # Port configuration JSON
-│   └── telegram.json
+├── ports/              # Yours to use; the kernel writes nothing here
 └── children/           # Child shells
     └── worker-1/
 ```
@@ -363,7 +363,7 @@ Hermes (root)
 
 ### Filesystem Persistence
 
-`TileStore.flush()` writes each tile as a JSON file in `tiles/`. `TileStore.load()` reads them back. The universe directory structure is created by `Universe::create()` and validated by `Universe::validate()`.
+Only tiles (and `shell.json`) are written to disk; ports, allowances, the tick and the budget used are not. `TileStore.flush()` writes each tile as a JSON file in `tiles/`. `TileStore.load()` reads them back. The universe directory structure is created by `Universe::create()` and validated by `Universe::validate()`.
 
 ### Deadband Monitoring
 
@@ -380,16 +380,18 @@ pub struct TileDeadband {
 
 A tile in deadband (current within [lower, upper]) doesn't need attention. The trend field tracks whether the value is stable, drifting, oscillating, or diverging.
 
+`ShellKind::is_sandboxed()` is a label for the layers above: this crate does not sandbox anything.
+
 ## The Math
 
 This is primarily a systems/data-structure crate. The quantitative elements:
 
 ### Tile ID Generation
 
-Atomic counter with relaxed ordering:
+Time, process id and an atomic counter, so a later run does not reuse an id:
 
 ```
-tile_id = "tile-{N}"  where N = fetch_add(1, Relaxed)
+tile_id = "tile-{time}-{process id}-{counter}"
 ```
 
 ### Conservation Budget
@@ -407,13 +409,9 @@ Recursive directory size computation:
 size(dir) = Σ file_size(file) + Σ size(subdir)
 ```
 
-### Betti Curve (in persistence)
-
-Tracks how dimensions of H⁰ and H¹ change across filtration values — not directly in this crate but supported by the tick-based temporal structure.
-
 ## Test Suite
 
-**55+ tests** covering:
+Tests cover:
 
 - ShellId: creation, display, clone/eq/hash, uniqueness
 - ShellKind: hermes/sandboxed checks, labels, display
