@@ -22,13 +22,7 @@ impl ShellId {
     }
 
     pub fn generate() -> Self {
-        Self(format!(
-            "shell-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ))
+        Self(format!("shell-{}", unique_suffix()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -224,10 +218,13 @@ fn dir_size(path: &Path) -> u64 {
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
-                total += dir_size(&p);
-            } else if let Ok(meta) = p.metadata() {
-                total += meta.len();
+            // `entry.metadata` does not follow links, so there are no cycles.
+            if let Ok(meta) = entry.metadata() {
+                total += if meta.is_dir() {
+                    dir_size(&p)
+                } else {
+                    meta.len()
+                };
             }
         }
     }
@@ -477,11 +474,58 @@ pub struct Tile {
     pub metadata: HashMap<String, String>,
 }
 
-static TILE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Time, process and a counter, so that ids made by a later run do not repeat
+/// ids already on disk.
+fn unique_suffix() -> String {
+    let n = ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{:x}-{:x}-{}", nanos, std::process::id(), n)
+}
 
 fn next_tile_id() -> String {
-    let n = TILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("tile-{}", n)
+    format!("tile-{}", unique_suffix())
+}
+
+/// A name that stays inside the directory it is put in.
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+impl Tile {
+    fn check(&self) -> Result<(), String> {
+        if !safe_name(&self.id) {
+            return Err(format!(
+                "tile id {:?} must be letters, digits, '-', '_' or '.', not starting with '.'",
+                self.id
+            ));
+        }
+        let numbers = self
+            .deadband
+            .iter()
+            .flat_map(|d| [d.lower, d.upper, d.current])
+            .chain([self.conservation_delta]);
+        let trend = match self.deadband.as_ref().map(|d| &d.trend) {
+            Some(DeadbandTrend::Drifting(x) | DeadbandTrend::Oscillating(x)) => *x,
+            _ => 0.0,
+        };
+        if numbers.chain([trend]).any(|x| !x.is_finite()) {
+            return Err(format!(
+                "tile {} holds a number that is not finite",
+                self.id
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Tile {
@@ -538,14 +582,8 @@ impl Tile {
     }
 
     pub fn describe(&self) -> String {
-        let room = self
-            .room_id
-            .as_deref()
-            .unwrap_or("no-room");
-        let parent = self
-            .parent_id
-            .as_deref()
-            .unwrap_or("none");
+        let room = self.room_id.as_deref().unwrap_or("no-room");
+        let parent = self.parent_id.as_deref().unwrap_or("none");
         format!(
             "[{}] {} ({}) room={} parent={} children={} status={} \"{}\"",
             self.id,
@@ -555,8 +593,11 @@ impl Tile {
             parent,
             self.children.len(),
             self.status,
-            if self.content.text.len() > 60 {
-                format!("{}...", &self.content.text[..60])
+            if self.content.text.chars().count() > 60 {
+                format!(
+                    "{}...",
+                    self.content.text.chars().take(60).collect::<String>()
+                )
             } else {
                 self.content.text.clone()
             }
@@ -712,30 +753,24 @@ impl TileIndex {
         }
         // by_tick — sorted insert
         let entry = (tile.created_tick, tile.id.clone());
-        let pos = self.by_tick.binary_search_by(|t| t.0.cmp(&tile.created_tick)).unwrap_or_else(|e| e);
+        let pos = self
+            .by_tick
+            .binary_search_by(|t| t.0.cmp(&tile.created_tick))
+            .unwrap_or_else(|e| e);
         self.by_tick.insert(pos, entry);
     }
 
     pub fn remove(&mut self, tile: &Tile) {
-        if let Some(ref room_id) = tile.room_id {
-            if let Some(v) = self.by_room.get_mut(room_id) {
-                v.retain(|id| id != &tile.id);
-            }
-        }
-        if let Some(v) = self.by_type.get_mut(&tile.tile_type.to_string()) {
-            v.retain(|id| id != &tile.id);
-        }
-        if let Some(v) = self.by_status.get_mut(&tile.status.to_string()) {
-            v.retain(|id| id != &tile.id);
-        }
-        if let Some(ref parent_id) = tile.parent_id {
-            if let Some(v) = self.by_parent.get_mut(parent_id) {
-                v.retain(|id| id != &tile.id);
-            }
-        }
-        if let Some(ref ensign_id) = tile.ensign_id {
-            if let Some(v) = self.by_ensign.get_mut(ensign_id) {
-                v.retain(|id| id != &tile.id);
+        // Look everywhere: the tile may have changed since it was indexed.
+        for map in [
+            &mut self.by_room,
+            &mut self.by_type,
+            &mut self.by_status,
+            &mut self.by_parent,
+            &mut self.by_ensign,
+        ] {
+            for ids in map.values_mut() {
+                ids.retain(|id| id != &tile.id);
             }
         }
         self.by_tick.retain(|(_, id)| id != &tile.id);
@@ -769,7 +804,13 @@ impl TileStore {
         }
     }
 
+    /// Add a tile, or replace the one with the same id. An id that would not
+    /// work as a file name, or a number that is not finite, is an error.
     pub fn store(&mut self, tile: Tile) -> Result<(), String> {
+        tile.check()?;
+        if let Some(old) = self.tiles.get(&tile.id) {
+            self.index.remove(old);
+        }
         self.index.index(&tile);
         self.tiles.insert(tile.id.clone(), tile);
         Ok(())
@@ -784,10 +825,7 @@ impl TileStore {
     }
 
     pub fn query(&self, filter: TileFilter) -> Vec<&Tile> {
-        self.tiles
-            .values()
-            .filter(|t| filter.matches(t))
-            .collect()
+        self.tiles.values().filter(|t| filter.matches(t)).collect()
     }
 
     pub fn children_of(&self, tile_id: &str) -> Vec<&Tile> {
@@ -812,11 +850,18 @@ impl TileStore {
     pub fn flush(&self) -> Result<(), String> {
         fs::create_dir_all(&self.universe.tiles_dir)
             .map_err(|e| format!("create tiles dir: {}", e))?;
+        // Check them all first: `get_mut` can change a tile after `store`.
+        for tile in self.tiles.values() {
+            tile.check()?;
+        }
         for tile in self.tiles.values() {
             let path = self.universe.tile_path(&tile.id);
             let json = serde_json::to_string_pretty(tile)
                 .map_err(|e| format!("serialize tile {}: {}", tile.id, e))?;
-            fs::write(&path, json)
+            // Write beside it, then rename, so a failure keeps the old file.
+            let partial = format!("{}.tmp", path);
+            fs::write(&partial, json)
+                .and_then(|()| fs::rename(&partial, &path))
                 .map_err(|e| format!("write tile {}: {}", tile.id, e))?;
         }
         Ok(())
@@ -827,8 +872,8 @@ impl TileStore {
         if !dir.is_dir() {
             return Ok(());
         }
-        self.tiles.clear();
-        self.index = TileIndex::new();
+        // Nothing changes unless every file loads.
+        let mut tiles = HashMap::new();
         for entry in fs::read_dir(dir).map_err(|e| format!("read tiles dir: {}", e))? {
             let entry = entry.map_err(|e| format!("read entry: {}", e))?;
             let path = entry.path();
@@ -837,10 +882,15 @@ impl TileStore {
                     .map_err(|e| format!("read {}: {}", path.display(), e))?;
                 let tile: Tile = serde_json::from_str(&data)
                     .map_err(|e| format!("parse {}: {}", path.display(), e))?;
-                self.index.index(&tile);
-                self.tiles.insert(tile.id.clone(), tile);
+                tile.check()?;
+                if path.file_stem().and_then(|s| s.to_str()) != Some(tile.id.as_str()) {
+                    return Err(format!("{} holds tile {}", path.display(), tile.id));
+                }
+                tiles.insert(tile.id.clone(), tile);
             }
         }
+        self.index.rebuild(&tiles);
+        self.tiles = tiles;
         Ok(())
     }
 }
@@ -876,7 +926,12 @@ impl Allowance {
     }
 
     pub fn use_api(&mut self, cost: f64) -> Result<(), String> {
-        if self.remaining_budget() < cost {
+        if !(cost.is_finite() && cost >= 0.0) {
+            return Err(format!("cost {} is not a non-negative number", cost));
+        }
+        // Also refuses when the budget itself is not a number.
+        let fits = cost <= self.remaining_budget();
+        if !fits {
             return Err(format!(
                 "budget exceeded: remaining {} < cost {}",
                 self.remaining_budget(),
@@ -1001,6 +1056,27 @@ pub struct ShellStatus {
 // ShellKernel
 // ---------------------------------------------------------------------------
 
+/// The real location of a path whose last parts need not exist yet.
+fn resolve(path: &Path) -> Option<std::path::PathBuf> {
+    // The limit also bounds the recursion below.
+    if path.as_os_str().is_empty() || path.as_os_str().len() > 4096 {
+        return None;
+    }
+    if let Ok(real) = path.canonicalize() {
+        return Some(real);
+    }
+    // Something is there but leads nowhere (a broken link).
+    if path.symlink_metadata().is_ok() {
+        return None;
+    }
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Some(resolve(parent)?.join(name))
+}
+
 /// THE kernel — the hermes-construct. Empty shell, no rooms, no ensigns, no APIs.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ShellKernel {
@@ -1017,6 +1093,10 @@ pub struct ShellKernel {
     pub child_shells: Vec<ShellId>,
     pub tick: u64,
     pub config: ShellConfig,
+    #[serde(default)]
+    created_since_tick: u32,
+    #[serde(default)]
+    spent_since_tick: f64,
 }
 
 impl ShellKernel {
@@ -1038,6 +1118,8 @@ impl ShellKernel {
             child_shells: Vec::new(),
             tick: 0,
             config: ShellConfig::default_config(),
+            created_since_tick: 0,
+            spent_since_tick: 0.0,
         }
     }
 
@@ -1076,7 +1158,13 @@ impl ShellKernel {
         if self.child_shells.len() as u32 >= self.config.max_child_shells {
             return Err("max child shells reached".to_string());
         }
+        if !safe_name(name) {
+            return Err(format!("child name {:?} is not allowed", name));
+        }
         let child_path = format!("{}/children/{}", self.universe.path, name);
+        if Path::new(&child_path).exists() {
+            return Err(format!("child {} already exists", name));
+        }
         let mut child = ShellKernel::new(kind, &child_path);
         child.parent_shell = Some(self.id.clone());
         child.tick = self.tick;
@@ -1097,12 +1185,15 @@ impl ShellKernel {
         }
         let mut tile = Tile::with_tick(tile_type, content, self.tick);
         let cost = 0.01; // base cost per tile
-        if self.conservation_used + cost > self.conservation_budget {
+        let fits = self.conservation_used + cost <= self.conservation_budget;
+        if !fits {
             return Err("conservation budget exceeded".to_string());
         }
         self.conservation_used += cost;
         tile.conservation_delta = cost;
         self.tile_store.store(tile.clone())?;
+        self.created_since_tick = self.created_since_tick.saturating_add(1);
+        self.spent_since_tick += cost;
         Ok(tile)
     }
 
@@ -1112,8 +1203,7 @@ impl ShellKernel {
 
     /// Advance one tick.
     pub fn advance_tick(&mut self) -> ShellTickResult {
-        let tiles_before = self.tile_store.count();
-        self.tick += 1;
+        self.tick = self.tick.saturating_add(1);
 
         // Count completed tiles
         let completed = self
@@ -1123,13 +1213,14 @@ impl ShellKernel {
             .filter(|t| t.status == TileStatus::Complete)
             .count() as u32;
 
-        let created = self.tile_store.count() as u32 - tiles_before as u32;
+        let created = std::mem::take(&mut self.created_since_tick);
+        let spent = std::mem::take(&mut self.spent_since_tick);
         let active_ports = self.ports.values().filter(|p| p.enabled).count() as u32;
 
         ShellTickResult {
             tiles_created: created,
             tiles_completed: completed,
-            conservation_delta: self.conservation_used,
+            conservation_delta: spent,
             active_ports,
             children_active: self.child_shells.len() as u32,
         }
@@ -1155,18 +1246,16 @@ impl ShellKernel {
         self.kind.is_sandboxed()
     }
 
+    /// Whether `path` lies inside the universe, links followed. Paths that
+    /// cannot be resolved, and `..` below a missing directory, are refused.
+    /// A check only: it does not restrict what the process can open.
     pub fn can_access(&self, path: &str) -> bool {
-        let canonical_universe = std::path::Path::new(&self.universe.path)
-            .canonicalize()
-            .ok();
-        let canonical_path = std::path::Path::new(path).canonicalize().ok();
-
-        match (canonical_universe, canonical_path) {
-            (Some(u), Some(p)) => p.starts_with(&u),
-            _ => {
-                // Fallback: string prefix check
-                path.starts_with(&self.universe.path)
-            }
+        match (
+            resolve(Path::new(&self.universe.path)),
+            resolve(Path::new(path)),
+        ) {
+            (Some(root), Some(path)) => path.starts_with(root),
+            _ => false,
         }
     }
 
@@ -1198,6 +1287,79 @@ mod tests {
     }
 
     // --- ShellId ---
+
+    // --- Regressions ---
+
+    #[test]
+    fn tile_ids_do_not_restart() {
+        let a = Tile::new(TileType::Thought, "a").id;
+        let b = Tile::new(TileType::Thought, "b").id;
+        assert_ne!(a, b);
+        // A later process must not make the same ids again.
+        assert_ne!(a, "tile-1");
+        assert!(a.len() > 12, "{a}");
+    }
+
+    #[test]
+    fn tick_reports_new_tiles_and_cost() {
+        let t = tmp();
+        let mut k = ShellKernel::new(ShellKind::Hermes, &kernel_path(&t, "k"));
+        k.tile(TileType::Thought, "a").unwrap();
+        k.tile(TileType::Thought, "b").unwrap();
+        let first = k.advance_tick();
+        assert_eq!(first.tiles_created, 2);
+        assert!((first.conservation_delta - 0.02).abs() < 1e-12);
+        assert_eq!(k.advance_tick().tiles_created, 0);
+    }
+
+    #[test]
+    fn bad_costs_are_refused() {
+        let mut a = Allowance::new("s", "api");
+        for cost in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(a.use_api(cost).is_err(), "{cost}");
+        }
+        assert_eq!(a.budget_used, 0.0);
+    }
+
+    #[test]
+    fn long_text_with_wide_characters_describes() {
+        let tile = Tile::new(TileType::Thought, &format!("a{}", "é".repeat(80)));
+        assert!(tile.describe().contains("..."));
+    }
+
+    #[test]
+    fn names_stay_inside_the_universe() {
+        let t = tmp();
+        let root = kernel_path(&t, "k");
+        let mut k = ShellKernel::new(ShellKind::Hermes, &root);
+        k.bootstrap().unwrap();
+        assert!(k.spawn_child(ShellKind::Ensign, "../../out").is_err());
+        let mut tile = Tile::new(TileType::Thought, "x");
+        tile.id = "../x".into();
+        assert!(k.tile_store.store(tile).is_err());
+        assert!(!k.can_access(&format!("{root}-other/file")));
+        assert!(!k.can_access(&format!("{root}/missing/../../file")));
+        assert!(k.can_access(&format!("{root}/new-file")));
+    }
+
+    #[test]
+    fn a_very_long_path_is_refused_not_a_crash() {
+        let t = tmp();
+        let root = kernel_path(&t, "k");
+        let mut k = ShellKernel::new(ShellKind::Hermes, &root);
+        k.bootstrap().unwrap();
+        let long = format!("{root}{}", "/a".repeat(100_000));
+        assert!(!k.can_access(&long));
+    }
+
+    #[test]
+    fn replacing_a_tile_does_not_index_it_twice() {
+        let t = tmp();
+        let mut k = ShellKernel::new(ShellKind::Hermes, &kernel_path(&t, "k"));
+        let tile = k.tile(TileType::Thought, "x").unwrap();
+        k.tile_store.store(tile).unwrap();
+        assert_eq!(k.tile_store.index.by_tick.len(), 1);
+    }
 
     #[test]
     fn shell_id_new() {
@@ -1456,7 +1618,9 @@ mod tests {
     #[test]
     fn filter_matches_type() {
         let t = Tile::new(TileType::Observation, "x");
-        assert!(TileFilter::new().tile_type(TileType::Observation).matches(&t));
+        assert!(TileFilter::new()
+            .tile_type(TileType::Observation)
+            .matches(&t));
         assert!(!TileFilter::new().tile_type(TileType::Action).matches(&t));
     }
 
@@ -1519,8 +1683,8 @@ mod tests {
         let t2 = Tile::new(TileType::Action, "b");
         idx.index(&t1);
         idx.index(&t2);
-        assert!(idx.by_type.contains_key(&"Observation".to_string()));
-        assert!(idx.by_type.contains_key(&"Action".to_string()));
+        assert!(idx.by_type.contains_key("Observation"));
+        assert!(idx.by_type.contains_key("Action"));
     }
 
     #[test]
@@ -1601,7 +1765,7 @@ mod tests {
         let mut store = TileStore::new(&u);
         for i in 0..10 {
             let mut t = Tile::with_tick(TileType::System, &format!("{}", i), i);
-            t.created_tick = i as u64;
+            t.created_tick = i;
             store.store(t).unwrap();
         }
         let recent = store.recent(3);
@@ -1847,10 +2011,7 @@ mod tests {
         let mut k = ShellKernel::new(ShellKind::Hermes, &kernel_path(&tmp, "k17"));
         k.bootstrap().unwrap();
         let _child_id = k.spawn_child(ShellKind::ZeroClaw, "child1").unwrap();
-        let child_path = format!(
-            "{}/children/child1",
-            kernel_path(&tmp, "k17")
-        );
+        let child_path = format!("{}/children/child1", kernel_path(&tmp, "k17"));
         assert!(Path::new(&child_path).is_dir());
     }
 
@@ -1903,7 +2064,10 @@ mod tests {
     #[test]
     fn port_protocol_display() {
         assert_eq!(PortProtocol::Telegram.to_string(), "Telegram");
-        assert_eq!(PortProtocol::Custom("foo".into()).to_string(), "Custom(foo)");
+        assert_eq!(
+            PortProtocol::Custom("foo".into()).to_string(),
+            "Custom(foo)"
+        );
     }
 
     #[test]
